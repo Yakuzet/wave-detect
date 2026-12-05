@@ -1,0 +1,6 @@
+# WaveScanH2 v2: OTA yok; program 1.25 MB, kayıt (LittleFS) ~2.6 MB
+# Name,   Type, SubType,  Offset,   Size
+nvs,      data, nvs,      0x9000,   0x5000
+app0,     app,  factory,  0x10000,  0x140000
+spiffs,   data, spiffs,   0x150000, 0x2A0000
+coredump, data, coredump, 0x3F0000, 0x10000
