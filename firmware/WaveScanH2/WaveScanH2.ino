@@ -29,7 +29,7 @@ extern "C" {
 #include "esp_ieee802154.h"
 }
 
-#define FW_VER "2.1"
+#define FW_VER "2.2"
 
 // ---------------- Pinler (ESP32-H2 Super Mini) ----------------
 #define PIN_BTN 9    // BOOT tuşu
@@ -219,13 +219,19 @@ class RxCb : public BLECharacteristicCallbacks {
 };
 
 static uint32_t bleConnAt = 0, bleDiscAt = 0;
-static bool advPending = false;
+// Ölçüm döngüsü radyoyu hiç boş bırakmıyor; Bluetooth reklamları çıkamıyor, telefon bağlanırken ilk
+// paketler kaçıyor (Android'de hata 133). Bu yüzden 4 sn'de bir 0.8 sn ölçüme ara verip sık reklam yapılır,
+// bağlantının ilk 3 sn'sinde de ölçülmez. Bu anların 0.1 sn'lik kareleri işaretlenir (FL_BLE|FL_ADV).
+static const uint32_t ADV_PERIOD = 4000, ADV_ON = 800, CONN_QUIET = 3000;
+static volatile bool advOn = false;
+static uint32_t advAt = 0;
+static bool radioQuiet() { return advOn || (bleConn && millis() - bleConnAt < CONN_QUIET); }
 class SrvCb : public BLEServerCallbacks {
   void onConnect(BLEServer *s, ble_gap_conn_desc *d) override {
-    bleMtu = 23; btxHead = btxTail = 0; bleConn = true; bleConnAt = millis();
+    bleMtu = 23; btxHead = btxTail = 0; bleConnAt = millis(); bleConn = true; advOn = false;
   }
   void onDisconnect(BLEServer *s, ble_gap_conn_desc *d) override {
-    bleConn = false; liveOn = false; bleDiscAt = millis(); advPending = true;
+    bleConn = false; liveOn = false; bleDiscAt = millis();
   }
   void onMtuChanged(BLEServer *s, ble_gap_conn_desc *d, uint16_t mtu) override { bleMtu = mtu; }
 };
@@ -246,13 +252,15 @@ static void bleInit() {
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   adv->addServiceUUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
   adv->setScanResponse(true);
-  adv->setMinInterval(1600);                           // 1600 x 0.625 ms = 1 sn: ölçümü neredeyse hiç bozmaz
-  adv->setMaxInterval(2400);
-  BLEDevice::startAdvertising();
+  adv->setMinInterval(48);                             // pencere içinde 30-40 ms'de bir: telefon hemen bulur
+  adv->setMaxInterval(64);
 }
 
 static void bleTick() {
-  if (advPending && millis() - bleDiscAt > 300) { advPending = false; BLEDevice::startAdvertising(); }
+  uint32_t now = millis();
+  if (bleConn) advOn = false;                          // bağlanınca reklam kendiliğinden durur
+  else if (!advOn && now - bleDiscAt > 300 && (advAt == 0 || now - advAt >= ADV_PERIOD)) { advOn = true; advAt = now; BLEDevice::startAdvertising(); }
+  else if (advOn && now - advAt >= ADV_ON) { BLEDevice::stopAdvertising(); advOn = false; }
   bleDrain();
 }
 
@@ -301,7 +309,7 @@ static void ledTick() {
 }
 
 // ---------------- Kayıt: RAM halka tamponu + olaylar ----------------
-enum { FL_WIDE = 1, FL_MW = 2, FL_BLE = 4, FL_MARK = 8, FL_LOW = 16 };
+enum { FL_WIDE = 1, FL_MW = 2, FL_BLE = 4, FL_MARK = 8, FL_LOW = 16, FL_ADV = 32 };  // 32: Bluetooth için ölçüme ara verildi (4 ile birlikte)
 struct Frame { int8_t mx[NCH]; int8_t av[NCH]; uint8_t bz[NCH]; uint8_t fl; };
 #define RING 1200                     // 120 sn @ 10 Hz (~59 KB RAM)
 #define PRE_AUTO 100                  // garip olay: 10 sn öncesi
@@ -324,6 +332,7 @@ static bool prevMw = false, prevWide = false;
 static uint32_t lastEvMs[6] = {0, 0, 0, 0, 0, 0};
 static struct { bool active; uint8_t type; int8_t info; uint32_t trigFrame; uint32_t trigMs; } pend = {false, 0, 0, 0, 0};
 static uint8_t frameFlags = 0;        // bu 0.1 sn'nin bayrakları
+static bool advFrame = false;          // bu 0.1 sn'nin bir kısmında Bluetooth için ölçülmedi
 static bool markThisWindow = false;   // ince kayıt penceresinde kopma işareti oldu
 
 static String evPath(uint32_t seq) { return String("/ev/") + seq + ".bin"; }
@@ -466,8 +475,8 @@ static void logAccum() {
   }
   for (int i = 0; i < NCH; i++) { if (rMax[i] > accMax[i]) accMax[i] = rMax[i]; accBusy[i] += lastBusy[i]; }
   accFloor += bandFloor;
-  accFlags |= frameFlags & (FL_WIDE | FL_MW | FL_BLE);
-  if (sweeps < 10) accLow++;
+  accFlags |= (frameFlags & (FL_WIDE | FL_MW)) | (bleConn ? FL_BLE : 0);   // ara kareleri tutulan değer: kaydı "bağlı" yapmaz
+  if (sweeps < 10 && !advFrame) accLow++;
   if (++accN < 20) return;
   LogRec &r = logBuf[logBufN++];
   r.sec = accSec;
@@ -554,7 +563,7 @@ static void saveEvent() {
 static void recordFrame() {
   Frame &fr = ring[ringCount % RING];
   for (int i = 0; i < NCH; i++) { fr.mx[i] = rMax[i]; fr.av[i] = lastAvg[i]; fr.bz[i] = lastBusy[i]; }
-  fr.fl = frameFlags | (sweeps < 10 ? FL_LOW : 0);
+  fr.fl = frameFlags | (sweeps < 10 && !advFrame ? FL_LOW : 0);
   ringCount++;
 
   if (!baseInit) { for (int i = 0; i < NCH; i++) base[i] = rMax[i]; baseInit = true; }
@@ -562,7 +571,7 @@ static void recordFrame() {
   prevMw = mwFlag;
   if (wideFlag && !prevWide) trigger(EV_WIDE, wideRise);
   prevWide = wideFlag;
-  if (ringCount > 300 && !bleConn) {                  // ilk 30 sn taban otursun; telefon bağlıyken onun sinyali sayılmasın
+  if (ringCount > 300 && !bleConn && !advFrame) {                  // ilk 30 sn taban otursun; telefon bağlıyken onun sinyali sayılmasın
     for (int i = 0; i < NCH; i++)
       if (rMax[i] >= -50 && rMax[i] > base[i] + 35) { trigger(EV_SPIKE, (int8_t)i); break; }
   }
@@ -993,8 +1002,22 @@ static void finishReport() {
   for (int i = 0; i < NCH; i++) {
     lastAvg[i] = rCnt[i] ? rSum[i] / rCnt[i] : -127;
     lastBusy[i] = rCnt[i] ? (uint8_t)(rBusy[i] * 100 / rCnt[i]) : 0;
-    total += lastBusy[i];
   }
+  // Bluetooth arasına denk gelen karede ölçüm yok/eksik: son tam karenin değerleri tutulur
+  static bool qPrev = false;
+  static int8_t hMax[NCH], hAvg[NCH];
+  static uint8_t hBusy[NCH];
+  static bool hOk = false;
+  bool q = radioQuiet();
+  advFrame = q || qPrev;
+  qPrev = q;
+  if (advFrame && hOk) {
+    for (int i = 0; i < NCH; i++) { rMax[i] = hMax[i]; lastAvg[i] = hAvg[i]; lastBusy[i] = hBusy[i]; }
+  } else if (!advFrame) {
+    for (int i = 0; i < NCH; i++) { hMax[i] = rMax[i]; hAvg[i] = lastAvg[i]; hBusy[i] = lastBusy[i]; }
+    hOk = true;
+  }
+  for (int i = 0; i < NCH; i++) total += lastBusy[i];
   overallBusy = total / NCH;
 
   // Mikrodalga benzeri: 2445-2465 bölgesi sürekli ve diğerlerinden belirgin dolu
@@ -1007,7 +1030,7 @@ static void finishReport() {
   contUpdate();
   if (huntOn) huntUpdate();
   learnTick();
-  frameFlags = (wideFlag ? FL_WIDE : 0) | (mwFlag ? FL_MW : 0) | (bleConn ? FL_BLE : 0);
+  frameFlags = (wideFlag ? FL_WIDE : 0) | (mwFlag ? FL_MW : 0) | (bleConn ? FL_BLE : 0) | (advFrame ? FL_BLE | FL_ADV : 0);
 
   minuteTick();
   recordFrame();
@@ -1020,7 +1043,7 @@ static void finishReport() {
     for (int i = 0; i < NCH; i++) n += snprintf(b + n, sizeof b - n, ",%d", rMax[i]);
     for (int i = 0; i < NCH; i++) n += snprintf(b + n, sizeof b - n, ",%d", lastAvg[i]);
     for (int i = 0; i < NCH; i++) n += snprintf(b + n, sizeof b - n, ",%d", lastBusy[i]);
-    n += snprintf(b + n, sizeof b - n, ",%d,%d,%d\n", wideFlag ? 1 : 0, huntOn ? (huntType == HT_FLOOR ? 2 : 1) : 0, bleConn ? 1 : 0);
+    n += snprintf(b + n, sizeof b - n, ",%d,%d,%d\n", wideFlag ? 1 : 0, huntOn ? (huntType == HT_FLOOR ? 2 : 1) : 0, bleConn ? 1 : advFrame ? 2 : 0);
     // döküm sürerken canlı satırlar telefona gitmez (tampon dökümün)
     if (n < (int)sizeof b) emit(cur.on && cur.j.sink == SK_BLE ? (sinks & SK_USB) : sinks, b, n);
     if (edErrors > 20) say("E,ed_errors,%d\n", edErrors);
@@ -1050,15 +1073,18 @@ void setup() {
 
 void loop() {
   static uint32_t lastReport = 0;
-  for (int i = 0; i < NCH; i++) {
-    int8_t v = measure(FIRST_CH + i);
-    if (v == -127) continue;
-    if (v > rMax[i]) rMax[i] = v;
-    rSum[i] += v;
-    rCnt[i]++;
-    if (v >= busyDbm) rBusy[i]++;
+  if (radioQuiet()) delay(2);                          // Bluetooth'a radyo bırak
+  else {
+    for (int i = 0; i < NCH; i++) {
+      int8_t v = measure(FIRST_CH + i);
+      if (v == -127) continue;
+      if (v > rMax[i]) rMax[i] = v;
+      rSum[i] += v;
+      rCnt[i]++;
+      if (v >= busyDbm) rBusy[i]++;
+    }
+    sweeps++;
   }
-  sweeps++;
   handleButton();
   handleInput();
   uint32_t now = millis();

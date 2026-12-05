@@ -4,7 +4,7 @@ ESP32-H2 kartı ile 2.4 GHz bandını (2405–2480 MHz, 16 kanal) sürekli ölç
 
 ## Dosyalar
 
-- `firmware/WaveScanH2/WaveScanH2.ino`: kartın kodu (v2.1)
+- `firmware/WaveScanH2/WaveScanH2.ino`: kartın kodu (v2.2)
 - `firmware/WaveScanH2/partitions.csv`: özel bölüm tablosu (kayıt için ~2,6 MB)
 - `WaveDetect.apk`: Android uygulaması
 
