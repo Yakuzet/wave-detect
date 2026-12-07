@@ -33,11 +33,18 @@ Arduino IDE veya arduino-cli ile:
 5. Kayıtlar kendiliğinden aktarılır. Bitince kartı yine şarja tak.
 6. **Hatırlatma:** Kayıtlar sekmesinde "Kartı tak" hatırlatmasının süresini seç. Otomatik ayar ~16 saattir. Son aktarmadan bu süre geçerse uygulama bildirim gösterir. Hiç sorun yaşamadıysan kartı takman gerekmez.
 
+## Kopma dönemleri
+
+Kopmayı tam anında bildirmek mümkün değil. Bu yüzden birbirine yakın bildirimler (varsayılan: en fazla 15 dk arayla) tek bir **kopma dönemi** sayılır. Bir dönemde birden çok cihaz ya da aynı cihaz birkaç kez koptuysa dönem **aktif** sayılır; kopma o süre boyunca gerçekten yaşanıyordur. Dönem, ilk bildirimden 5 dk önce başlar ve son bildirimden 2 dk sonra biter. Bu sürenin bütünü, öncesindeki 1 saatle karşılaştırılır: hangi frekans normalden sık sıçradı, hava ne kadar doldu, taban gürültü yükseldi mi.
+
+Kart powerbankte açılınca saati bilmez. Telefona takmak için çekilince de yeniden açılır. Böyle bir açılışın saati, komşu açılışlardan tahmin edilir ve "saat tahmini" diye işaretlenir. Kartın tuşuyla yapılan bildirimler kayıtla her zaman tam hizalıdır.
+
 ## Yapay zekâ raporu
 
 Kayıtlar sekmesindeki "Rapor oluştur" düğmesi tek bir Markdown dosyası hazırlar. Telefonda paylaşma menüsü açılır, bilgisayarda dosya iner ve panoya kopyalanır. Dosyayı bir yapay zekâ sohbetine (ör. Claude) gönderip "kopmalarda ne oldu?" diye sorman yeter. Dosya kendini anlatır; içinde şunlar var:
 
 - ölçümün açıklaması, frekans ve Wi-Fi kanal tablosu,
-- her kopmanın öncesi ve sonrası (2 saniyelik ve 0,1 saniyelik kayıt), normal anlarla karşılaştırma,
+- kopma dönemleri: dönem boyunca hangi frekansın normalden sık sıçradığı, dönemin zaman çizelgesi, normal saatlerle karşılaştırma,
+- kartın tuşuyla bildirilen kopmaların 0,1 saniyelik kaydı,
 - kartın kendiliğinden yakaladığı garip anlar,
 - saatlik özet.
