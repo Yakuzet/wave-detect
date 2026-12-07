@@ -1,35 +1,31 @@
 /*
- * WaveScanH2 v2.0: ESP32-H2 ile sürekli çalışan 2.4 GHz enerji kaydedici
+ * WaveScanH2 v3.0: ESP32-H2 ile sürekli çalışan 2.4 GHz enerji kaydedici (Bluetooth yok, sadece USB)
  *
  * H2'nin 802.15.4 radyosu "energy detect" ile paket çözmeden, o frekanstaki ham sinyal gücünü ölçer:
  * Wi-Fi, Bluetooth, mikrodalga, mouse/kulaklık alıcıları... hepsi görünür.
  * 16 nokta: kanal 11..26 = 2405..2480 MHz (5 MHz arayla).
  *
  * Kart duvara/powerbanke takılı durur ve sürekli ölçer:
- *   - İnce kayıt (/log): her 2 sn'de 16 kanalın en güçlüsü + doluluğu. Halka; ~30 saat tutar.
+ *   - İnce kayıt (/log): her 2 sn'de 16 kanalın en güçlüsü + doluluğu. Hafıza dolunca en eski yarısı silinir.
  *   - Olaylar (/ev): kopma bildirimi ve garip olaylarda 0.1 sn çözünürlükte öncesi/sonrası.
  *   - Dakikalık özet (/min).
- * Telefon Bluetooth (Nordic UART benzeri servis, ad "WaveScan") ile, bilgisayar USB ile aynı komutlarla
- * kayıtları çeker. Protokol: proje kökündeki PROTOKOL.md.
+ * Telefon (USB OTG kablosu) ve bilgisayar aynı USB komutlarıyla kayıtları çeker. Protokol: PROTOKOL.md.
+ * Bluetooth bilerek yok: ölçümle aynı radyoyu paylaşıyor, ölçümü bozuyor ve güvenilir bağlanamıyordu.
  *
  * BOOT tuşu: bir basış = "kopma oldu" işareti (LED 3 kez beyaz yanıp söner).
  * LED (loş): yeşil/sarı/kırmızı = bant doluluğu, mor = mikrodalga, beyaz hızlı = bütün bant bastırıldı,
- *   mavi nabız = telefon bağlı, camgöbeği = cihaz tanıtılıyor, BUL modunda sıcak/soğuk renkleri.
+ *   camgöbeği = cihaz tanıtılıyor, BUL modunda sıcak/soğuk renkleri.
  *
  * Arduino: "ESP32H2 Dev Module", "USB CDC On Boot: Enabled", bölüm tablosu bu klasördeki partitions.csv
  */
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <Preferences.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
 extern "C" {
 #include "esp_ieee802154.h"
 }
 
-#define FW_VER "2.2"
+#define FW_VER "3.0"
 
 // ---------------- Pinler (ESP32-H2 Super Mini) ----------------
 #define PIN_BTN 9    // BOOT tuşu
@@ -144,32 +140,15 @@ static char learnName[20] = "";
 static bool learnOk = false;
 static int8_t learnTop = -127;
 
-// ---------------- Çıkış: USB ve Bluetooth ----------------
-// Her satır hem USB'ye hem telefona gidebilir. USB'yi okuyan yoksa Serial.write ~2 sn bekler, bu yüzden
-// yalnızca tamponda yer varsa yazılır. Bluetooth'a giden satırlar bir halka tampona girer, loop'ta parça parça
-// bildirim olarak gönderilir; telefonun tamponu doluysa beklenir.
-enum { SK_USB = 1, SK_BLE = 2 };
-#define BTX 8192
-static uint8_t btx[BTX];
-static uint32_t btxHead = 0, btxTail = 0;           // head - tail = dolu bayt
-static volatile bool bleConn = false;
-static volatile bool bleSubOk = false;              // telefon bildirimleri açtı mı (ilk yazımda varsayılır)
-static volatile uint16_t bleMtu = 23;
-static bool liveOn = false;                         // V1: D satırları telefona da gitsin
-static BLECharacteristic *txChar = nullptr;
-static volatile bool notifyFail = false;
-
-static uint32_t bleFree() { return BTX - (btxHead - btxTail); }
-static uint32_t usbFree() { return Serial ? (uint32_t)Serial.availableForWrite() : 0; }
-static uint32_t sinkFree(uint8_t sk) { return sk == SK_BLE ? (bleConn ? bleFree() : 0) : usbFree(); }
+// ---------------- Çıkış: USB ----------------
+// USB'yi okuyan yoksa Serial.write ~2 sn bekler (powerbankteyken ölçüm durur), bu yüzden yalnızca tamponda
+// yer varsa yazılır.
+enum { SK_USB = 1 };
+static uint32_t sinkFree(uint8_t sk) { return Serial ? (uint32_t)Serial.availableForWrite() : 0; }
 
 static void emit(uint8_t sinks, const char *s, int n) {
   if (n <= 0) return;
   if ((sinks & SK_USB) && Serial && Serial.availableForWrite() >= n) Serial.write((const uint8_t *)s, n);
-  if ((sinks & SK_BLE) && bleConn && bleFree() >= (uint32_t)n) {
-    for (int i = 0; i < n; i++) btx[(btxHead + i) % BTX] = s[i];
-    btxHead += n;
-  }
 }
 static void vout(uint8_t sinks, const char *fmt, va_list a) {
   char b[320];
@@ -177,92 +156,8 @@ static void vout(uint8_t sinks, const char *fmt, va_list a) {
   if (n >= (int)sizeof b) n = sizeof b - 1;
   emit(sinks, b, n);
 }
-static void say(const char *fmt, ...) { va_list a; va_start(a, fmt); vout(SK_USB | SK_BLE, fmt, a); va_end(a); }
+static void say(const char *fmt, ...) { va_list a; va_start(a, fmt); vout(SK_USB, fmt, a); va_end(a); }
 static void reply(uint8_t sk, const char *fmt, ...) { va_list a; va_start(a, fmt); vout(sk, fmt, a); va_end(a); }
-
-class TxCb : public BLECharacteristicCallbacks {
-  void onStatus(BLECharacteristic *c, Status s, uint32_t code) override {
-    if (s != SUCCESS_NOTIFY) notifyFail = true;
-  }
-};
-
-// Bluetooth halka tamponunu bildirimlerle boşalt (her loop turunda birkaç parça)
-static void bleDrain() {
-  if (!bleConn) { btxTail = btxHead; return; }
-  for (int k = 0; k < 4 && btxHead != btxTail; k++) {
-    uint32_t len = btxHead - btxTail, lim = bleMtu > 23 ? bleMtu - 3 : 20;
-    if (len > lim) len = lim;
-    uint8_t chunk[256];
-    for (uint32_t i = 0; i < len; i++) chunk[i] = btx[(btxTail + i) % BTX];
-    notifyFail = false;
-    txChar->setValue(chunk, len);
-    txChar->notify();
-    if (notifyFail) return;                          // telefonun/yığının tamponu dolu: sonra tekrar dene
-    btxTail += len;
-  }
-}
-
-// ---------------- Komut alma ----------------
-// Bluetooth'tan gelen baytlar NimBLE görevinde gelir; küçük bir kuyruğa konur, loop'ta işlenir.
-#define BRX 512
-static uint8_t brx[BRX];
-static volatile uint32_t brxHead = 0, brxTail = 0;
-static portMUX_TYPE brxMux = portMUX_INITIALIZER_UNLOCKED;
-
-class RxCb : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *c) override {
-    String v = c->getValue();
-    portENTER_CRITICAL(&brxMux);
-    for (size_t i = 0; i < v.length(); i++) if (brxHead - brxTail < BRX) brx[brxHead++ % BRX] = v[i];
-    portEXIT_CRITICAL(&brxMux);
-  }
-};
-
-static uint32_t bleConnAt = 0, bleDiscAt = 0;
-// Ölçüm döngüsü radyoyu hiç boş bırakmıyor; Bluetooth reklamları çıkamıyor, telefon bağlanırken ilk
-// paketler kaçıyor (Android'de hata 133). Bu yüzden 4 sn'de bir 0.8 sn ölçüme ara verip sık reklam yapılır,
-// bağlantının ilk 3 sn'sinde de ölçülmez. Bu anların 0.1 sn'lik kareleri işaretlenir (FL_BLE|FL_ADV).
-static const uint32_t ADV_PERIOD = 4000, ADV_ON = 800, CONN_QUIET = 3000;
-static volatile bool advOn = false;
-static uint32_t advAt = 0;
-static bool radioQuiet() { return advOn || (bleConn && millis() - bleConnAt < CONN_QUIET); }
-class SrvCb : public BLEServerCallbacks {
-  void onConnect(BLEServer *s, ble_gap_conn_desc *d) override {
-    bleMtu = 23; btxHead = btxTail = 0; bleConnAt = millis(); bleConn = true; advOn = false;
-  }
-  void onDisconnect(BLEServer *s, ble_gap_conn_desc *d) override {
-    bleConn = false; liveOn = false; bleDiscAt = millis();
-  }
-  void onMtuChanged(BLEServer *s, ble_gap_conn_desc *d, uint16_t mtu) override { bleMtu = mtu; }
-};
-
-static void bleInit() {
-  BLEDevice::init("WaveScan");
-  BLEDevice::setMTU(247);
-  BLEServer *srv = BLEDevice::createServer();
-  srv->setCallbacks(new SrvCb());
-  BLEService *svc = srv->createService("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
-  txChar = svc->createCharacteristic("6E400003-B5A3-F393-E0A9-E50E24DCCA9E", BLECharacteristic::PROPERTY_NOTIFY);
-  txChar->addDescriptor(new BLE2902());
-  txChar->setCallbacks(new TxCb());
-  BLECharacteristic *rx = svc->createCharacteristic("6E400002-B5A3-F393-E0A9-E50E24DCCA9E",
-                                                    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
-  rx->setCallbacks(new RxCb());
-  svc->start();
-  BLEAdvertising *adv = BLEDevice::getAdvertising();
-  adv->addServiceUUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
-  adv->setScanResponse(true);
-  adv->setMinInterval(48);                             // pencere içinde 30-40 ms'de bir: telefon hemen bulur
-  adv->setMaxInterval(64);
-}
-
-static void bleTick() {
-  uint32_t now = millis();
-  if (bleConn) advOn = false;                          // bağlanınca reklam kendiliğinden durur
-  else if (!advOn && now - bleDiscAt > 300 && (advAt == 0 || now - advAt >= ADV_PERIOD)) { advOn = true; advAt = now; BLEDevice::startAdvertising(); }
-  else if (advOn && now - advAt >= ADV_ON) { BLEDevice::stopAdvertising(); advOn = false; }
-  bleDrain();
-}
 
 // ---------------- RGB LED ----------------
 static void ledSet(uint8_t r, uint8_t g, uint8_t b) {
@@ -302,14 +197,13 @@ static void ledTick() {
   }
   if (wideFlag) { if ((now / 80) % 2) ledSet(30, 30, 30); else ledSet(0, 0, 0); return; }
   if (mwFlag) { if ((now / 200) % 2) ledSet(16, 0, 16); else ledSet(0, 0, 0); return; }
-  if (bleConn && (now % 2000) < 120) { ledSet(0, 0, 25); return; }   // telefon bağlı: 2 sn'de bir mavi
   if (overallBusy < 15) ledSet(0, 5, 0);                              // loş: geceleri rahatsız etmesin
   else if (overallBusy < 40) ledSet(6, 4, 0);
   else ledSet(8, 0, 0);
 }
 
 // ---------------- Kayıt: RAM halka tamponu + olaylar ----------------
-enum { FL_WIDE = 1, FL_MW = 2, FL_BLE = 4, FL_MARK = 8, FL_LOW = 16, FL_ADV = 32 };  // 32: Bluetooth için ölçüme ara verildi (4 ile birlikte)
+enum { FL_WIDE = 1, FL_MW = 2, FL_BLE = 4, FL_MARK = 8, FL_LOW = 16 };   // 4: eski sürümlerde "Bluetooth bağlı"; artık konmaz
 struct Frame { int8_t mx[NCH]; int8_t av[NCH]; uint8_t bz[NCH]; uint8_t fl; };
 #define RING 1200                     // 120 sn @ 10 Hz (~59 KB RAM)
 #define PRE_AUTO 100                  // garip olay: 10 sn öncesi
@@ -332,7 +226,6 @@ static bool prevMw = false, prevWide = false;
 static uint32_t lastEvMs[6] = {0, 0, 0, 0, 0, 0};
 static struct { bool active; uint8_t type; int8_t info; uint32_t trigFrame; uint32_t trigMs; } pend = {false, 0, 0, 0, 0};
 static uint8_t frameFlags = 0;        // bu 0.1 sn'nin bayrakları
-static bool advFrame = false;          // bu 0.1 sn'nin bir kısmında Bluetooth için ölçülmedi
 static bool markThisWindow = false;   // ince kayıt penceresinde kopma işareti oldu
 
 static String evPath(uint32_t seq) { return String("/ev/") + seq + ".bin"; }
@@ -343,11 +236,12 @@ static String evPath(uint32_t seq) { return String("/ev/") + seq + ".bin"; }
 #define REC_SIZE 38
 #define SEG_MAX_BYTES 65536
 #define RECS_PER_SEG ((SEG_MAX_BYTES - SEG_HDR) / REC_SIZE)
-#define LOGBUF_RECS 32                // RAM'de biriktir, ~1 dk'da bir yaz (flash yıpranmasın)
+#define LOGBUF_RECS 8                 // RAM'de biriktir, ~16 sn'de bir yaz (kart çekilince en fazla bu kadar kaybolur)
 struct __attribute__((packed)) SegHeader { uint32_t magic, seg, boot, startUptime, epochAtBoot; uint16_t recSize, version; };
 struct __attribute__((packed)) LogRec { uint32_t sec; uint8_t flags; int8_t floor; int8_t mx[NCH]; uint8_t bz[NCH]; };
 
-static uint32_t segFirst = 0, segNext = 0, segBootFirst = 0, maxSeg = 20;
+static uint32_t segFirst = 0, segNext = 0, segBootFirst = 0;
+static uint32_t logBytes = 0, logBudget = 0;   // ince kayıt dosyalarının toplam boyu / ayrılan yer
 static uint32_t segRecs = 0;          // açık segmentteki kayıt sayısı (yazılmamışlar dahil)
 static LogRec logBuf[LOGBUF_RECS];
 static uint8_t logBufN = 0;
@@ -362,10 +256,28 @@ static uint32_t accSec = 0;
 static String segPath(uint32_t s) { return String("/log/") + s + ".bin"; }
 static uint32_t segOpen() { return segNext - 1; }
 
+static uint32_t fileSize(const String &path) {
+  File f = LittleFS.open(path, "r");
+  uint32_t n = f ? f.size() : 0;
+  if (f) f.close();
+  return n;
+}
+
 static void segRemoveOldest() {
   if (segFirst + 1 >= segNext) return;              // açık olanı silme
-  LittleFS.remove(segPath(segFirst));
+  String path = segPath(segFirst);
+  uint32_t n = fileSize(path);
+  LittleFS.remove(path);
+  logBytes = logBytes > n ? logBytes - n : 0;
   segFirst++;
+}
+
+// Hafıza doldu: ince kaydın en eski yarısı silinir, kayıt devam eder (kullanıcı isteği: bağlanmadıysa
+// sorun yok demektir). Kopma ayrıntıları (/ev) ayrı tutulur, bundan etkilenmez.
+static void logHalve() {
+  uint32_t from = segFirst;
+  while (logBytes > logBudget / 2 && segFirst + 1 < segNext) segRemoveOldest();
+  say("I,halved,%lu,%lu\n", (unsigned long)from, (unsigned long)segFirst);
 }
 
 // Olay silme: kopma bildirimleri (elle/tuşla) korunur. Otomatik olaylar (ortamdaki ani sinyal vb.) sık olur;
@@ -399,8 +311,8 @@ static void evEvict() {
 
 static void ensureSpace() {
   while (LittleFS.totalBytes() - LittleFS.usedBytes() < 96 * 1024) {
-    if (evPresent() > 5) evEvict();
-    else if (segNext - segFirst > 2) segRemoveOldest();
+    // önce ince kaydın en eskisi; kopma ayrıntıları (olaylar) en son
+    if (segNext - segFirst > 2) segRemoveOldest();
     else if (evPresent() > 0) evEvict();
     else break;
   }
@@ -409,13 +321,14 @@ static void ensureSpace() {
 static void segStart() {
   uint32_t s = segNext++;
   prefs.putUInt("segNext", segNext);
-  while (segNext - segFirst > maxSeg) segRemoveOldest();
+  if (logBytes + SEG_MAX_BYTES > logBudget) logHalve();
   ensureSpace();
   File f = LittleFS.open(segPath(s), "w");
   if (f) {
     SegHeader h = {SEG_MAGIC, s, bootNo, millis() / 1000, epochAtBoot, REC_SIZE, 1};
     f.write((uint8_t *)&h, sizeof h);
     f.close();
+    logBytes += sizeof h;
   }
   segRecs = 0;
 }
@@ -423,7 +336,7 @@ static void segStart() {
 static void logFlush() {
   if (!fsOk || !logBufN) return;
   File f = LittleFS.open(segPath(segOpen()), "a");
-  if (f) { f.write((uint8_t *)logBuf, logBufN * sizeof(LogRec)); f.close(); }
+  if (f) { f.write((uint8_t *)logBuf, logBufN * sizeof(LogRec)); f.close(); logBytes += logBufN * sizeof(LogRec); }
   logBufN = 0;
 }
 
@@ -438,21 +351,22 @@ static void logInit() {
     if (n < lo) lo = n;
     if (n > hi) hi = n;
     any = true;
+    logBytes += f.size();
     f.close();
   }
   d.close();
   if (any && hi + 1 > segNext) segNext = hi + 1;
   segFirst = any ? lo : segNext;
-  // olaylara ve dakikalara ~700 KB bırak, gerisi ince kayıt
-  int64_t avail = (int64_t)LittleFS.totalBytes() - 720 * 1024;
-  maxSeg = avail > 0 ? (uint32_t)(avail / SEG_MAX_BYTES) : 4;
-  if (maxSeg < 4) maxSeg = 4;
-  if (maxSeg > 60) maxSeg = 60;
+  // olaylara (30 x ~20 KB) ve dakikalara ~720 KB bırak; gerisinin %90'ı ince kayıt
+  // (dosya sistemi her 4 KB blokta biraz yer kullanır, %10 pay bunun için)
+  int64_t avail = ((int64_t)LittleFS.totalBytes() - 720 * 1024) * 9 / 10;
+  logBudget = avail > 4 * SEG_MAX_BYTES ? (uint32_t)avail : 4 * SEG_MAX_BYTES;
   segStart();                                        // her açılış yeni segmentle başlar
   segBootFirst = segOpen();
 }
 
-static float capHours() { return maxSeg * (float)RECS_PER_SEG * 2.0f / 3600.0f; }
+// boştan dolana kadar geçen süre (saat): her 2 sn'de bir 38 baytlık kayıt
+static float capHours() { return (float)logBudget / REC_SIZE * 2.0f / 3600.0f; }
 
 // telefon saati verince bu açılışın segment başlıklarına yaz
 static void setEpoch(uint32_t epoch) {
@@ -475,8 +389,8 @@ static void logAccum() {
   }
   for (int i = 0; i < NCH; i++) { if (rMax[i] > accMax[i]) accMax[i] = rMax[i]; accBusy[i] += lastBusy[i]; }
   accFloor += bandFloor;
-  accFlags |= (frameFlags & (FL_WIDE | FL_MW)) | (bleConn ? FL_BLE : 0);   // ara kareleri tutulan değer: kaydı "bağlı" yapmaz
-  if (sweeps < 10 && !advFrame) accLow++;
+  accFlags |= frameFlags & (FL_WIDE | FL_MW | FL_BLE);
+  if (sweeps < 10) accLow++;
   if (++accN < 20) return;
   LogRec &r = logBuf[logBufN++];
   r.sec = accSec;
@@ -563,7 +477,7 @@ static void saveEvent() {
 static void recordFrame() {
   Frame &fr = ring[ringCount % RING];
   for (int i = 0; i < NCH; i++) { fr.mx[i] = rMax[i]; fr.av[i] = lastAvg[i]; fr.bz[i] = lastBusy[i]; }
-  fr.fl = frameFlags | (sweeps < 10 && !advFrame ? FL_LOW : 0);
+  fr.fl = frameFlags | (sweeps < 10 ? FL_LOW : 0);
   ringCount++;
 
   if (!baseInit) { for (int i = 0; i < NCH; i++) base[i] = rMax[i]; baseInit = true; }
@@ -571,7 +485,7 @@ static void recordFrame() {
   prevMw = mwFlag;
   if (wideFlag && !prevWide) trigger(EV_WIDE, wideRise);
   prevWide = wideFlag;
-  if (ringCount > 300 && !bleConn && !advFrame) {                  // ilk 30 sn taban otursun; telefon bağlıyken onun sinyali sayılmasın
+  if (ringCount > 300) {                              // ilk 30 sn taban otursun
     for (int i = 0; i < NCH; i++)
       if (rMax[i] >= -50 && rMax[i] > base[i] + 35) { trigger(EV_SPIKE, (int8_t)i); break; }
   }
@@ -829,15 +743,14 @@ static void handleCmd(char *c, uint8_t sk) {
   if (!len) return;
   if (c[0] == 'Z') {                                      // durum
     char cap[12]; snprintf(cap, sizeof cap, "%.1f", capHours());
-    reply(sk, "Z,%lu,%lu,%lu,%lu,%lu,%lu,%s,%lu,%lu,%s\n", (unsigned long)bootNo, (unsigned long)millis(), (unsigned long)epochAtBoot,
+    reply(sk, "Z,%lu,%lu,%lu,%lu,%lu,%lu,%s,%lu,%lu,%s,%lu,%lu\n", (unsigned long)bootNo, (unsigned long)millis(), (unsigned long)epochAtBoot,
           (unsigned long)segFirst, (unsigned long)segNext, (unsigned long)(SEG_HDR + segRecs * REC_SIZE), cap,
-          (unsigned long)evFirst, (unsigned long)evNext, FW_VER);
+          (unsigned long)evFirst, (unsigned long)evNext, FW_VER, (unsigned long)(logBytes + logBufN * sizeof(LogRec)), (unsigned long)logBudget);
   } else if (c[0] == 'U' && len > 1) {                    // U<epoch> -> saat
     uint32_t e = strtoul(c + 1, nullptr, 10);
     if (e > 1600000000UL) { setEpoch(e); reply(sk, "I,time,%lu\n", (unsigned long)e); }
-  } else if (c[0] == 'V' && len > 1) {                    // V1/V0 -> telefona canlı akış
-    if (sk == SK_BLE) liveOn = c[1] == '1';
-    reply(sk, "I,live,%d\n", liveOn ? 1 : 0);
+  } else if (c[0] == 'V' && len > 1) {                    // V1/V0: eski Bluetooth komutu; USB'de canlı akış hep açık
+    reply(sk, "I,live,1\n");
   } else if (c[0] == 'S' && c[1] == 'g' && len > 2) {     // Sg<n> -> ince kayıt segmenti
     jobAdd(J_SEG, strtoul(c + 2, nullptr, 10), sk);
   } else if (c[0] == 'T' && len > 1) {                    // T-80 -> doluluk eşiği
@@ -886,8 +799,8 @@ static void handleCmd(char *c, uint8_t sk) {
   }
 }
 
-static char usbBuf[96], bleBuf[192];
-static int usbLen = 0, bleLen = 0;
+static char usbBuf[192];
+static int usbLen = 0;
 
 static void handleInput() {
   while (Serial.available()) {
@@ -895,14 +808,7 @@ static void handleInput() {
     if (ch == '\n' || ch == '\r') { usbBuf[usbLen] = 0; handleCmd(usbBuf, SK_USB); usbLen = 0; }
     else if (usbLen < (int)sizeof usbBuf - 1) usbBuf[usbLen++] = ch;
   }
-  while (brxTail != brxHead) {
-    char ch;
-    portENTER_CRITICAL(&brxMux);
-    ch = brx[brxTail++ % BRX];
-    portEXIT_CRITICAL(&brxMux);
-    if (ch == '\n' || ch == '\r') { bleBuf[bleLen] = 0; handleCmd(bleBuf, SK_BLE); bleLen = 0; }
-    else if (bleLen < (int)sizeof bleBuf - 1) bleBuf[bleLen++] = ch;
-  }
+
 }
 
 // ---------------- Tuş: bir basış = kopma oldu ----------------
@@ -1002,22 +908,8 @@ static void finishReport() {
   for (int i = 0; i < NCH; i++) {
     lastAvg[i] = rCnt[i] ? rSum[i] / rCnt[i] : -127;
     lastBusy[i] = rCnt[i] ? (uint8_t)(rBusy[i] * 100 / rCnt[i]) : 0;
+    total += lastBusy[i];
   }
-  // Bluetooth arasına denk gelen karede ölçüm yok/eksik: son tam karenin değerleri tutulur
-  static bool qPrev = false;
-  static int8_t hMax[NCH], hAvg[NCH];
-  static uint8_t hBusy[NCH];
-  static bool hOk = false;
-  bool q = radioQuiet();
-  advFrame = q || qPrev;
-  qPrev = q;
-  if (advFrame && hOk) {
-    for (int i = 0; i < NCH; i++) { rMax[i] = hMax[i]; lastAvg[i] = hAvg[i]; lastBusy[i] = hBusy[i]; }
-  } else if (!advFrame) {
-    for (int i = 0; i < NCH; i++) { hMax[i] = rMax[i]; hAvg[i] = lastAvg[i]; hBusy[i] = lastBusy[i]; }
-    hOk = true;
-  }
-  for (int i = 0; i < NCH; i++) total += lastBusy[i];
   overallBusy = total / NCH;
 
   // Mikrodalga benzeri: 2445-2465 bölgesi sürekli ve diğerlerinden belirgin dolu
@@ -1030,22 +922,22 @@ static void finishReport() {
   contUpdate();
   if (huntOn) huntUpdate();
   learnTick();
-  frameFlags = (wideFlag ? FL_WIDE : 0) | (mwFlag ? FL_MW : 0) | (bleConn ? FL_BLE : 0) | (advFrame ? FL_BLE | FL_ADV : 0);
+  frameFlags = (wideFlag ? FL_WIDE : 0) | (mwFlag ? FL_MW : 0);
 
   minuteTick();
   recordFrame();
   if (fsOk) logAccum();
 
   // Canlı satır: D,ms,taramaSayisi,mw,max x16,ort x16,dolu% x16,bastirma,bul,ble
-  uint8_t sinks = (Serial ? SK_USB : 0) | (bleConn && liveOn ? SK_BLE : 0);
+  uint8_t sinks = Serial ? SK_USB : 0;
   if (sinks) {
     char b[320]; int n = snprintf(b, sizeof b, "D,%lu,%lu,%d", (unsigned long)millis(), (unsigned long)sweeps, mwFlag ? 1 : 0);
     for (int i = 0; i < NCH; i++) n += snprintf(b + n, sizeof b - n, ",%d", rMax[i]);
     for (int i = 0; i < NCH; i++) n += snprintf(b + n, sizeof b - n, ",%d", lastAvg[i]);
     for (int i = 0; i < NCH; i++) n += snprintf(b + n, sizeof b - n, ",%d", lastBusy[i]);
-    n += snprintf(b + n, sizeof b - n, ",%d,%d,%d\n", wideFlag ? 1 : 0, huntOn ? (huntType == HT_FLOOR ? 2 : 1) : 0, bleConn ? 1 : advFrame ? 2 : 0);
-    // döküm sürerken canlı satırlar telefona gitmez (tampon dökümün)
-    if (n < (int)sizeof b) emit(cur.on && cur.j.sink == SK_BLE ? (sinks & SK_USB) : sinks, b, n);
+    n += snprintf(b + n, sizeof b - n, ",%d,%d,%d\n", wideFlag ? 1 : 0, huntOn ? (huntType == HT_FLOOR ? 2 : 1) : 0, 0);
+    // segment dökümü sürerken canlı satır gönderilmez: USB tamponu dökümün, aktarım çabuk biter
+    if (n < (int)sizeof b && !(cur.on && cur.j.type == J_SEG)) emit(sinks, b, n);
     if (edErrors > 20) say("E,ed_errors,%d\n", edErrors);
   }
   edErrors = 0;
@@ -1063,7 +955,6 @@ void setup() {
   recorderInit();
   devLoad();
   logInit();
-  bleInit();
   esp_err_t e = esp_ieee802154_enable();
   esp_ieee802154_set_rx_when_idle(false);
   say("I,WaveScanH2,%s,enable=%d,fs=%d,boot=%lu,seg=%lu,cap=%.1f\n", FW_VER, (int)e, fsOk ? 1 : 0, (unsigned long)bootNo,
@@ -1073,18 +964,15 @@ void setup() {
 
 void loop() {
   static uint32_t lastReport = 0;
-  if (radioQuiet()) delay(2);                          // Bluetooth'a radyo bırak
-  else {
-    for (int i = 0; i < NCH; i++) {
-      int8_t v = measure(FIRST_CH + i);
-      if (v == -127) continue;
-      if (v > rMax[i]) rMax[i] = v;
-      rSum[i] += v;
-      rCnt[i]++;
-      if (v >= busyDbm) rBusy[i]++;
-    }
-    sweeps++;
+  for (int i = 0; i < NCH; i++) {
+    int8_t v = measure(FIRST_CH + i);
+    if (v == -127) continue;
+    if (v > rMax[i]) rMax[i] = v;
+    rSum[i] += v;
+    rCnt[i]++;
+    if (v >= busyDbm) rBusy[i]++;
   }
+  sweeps++;
   handleButton();
   handleInput();
   uint32_t now = millis();
@@ -1093,6 +981,5 @@ void loop() {
     finishReport();
   }
   jobTick();
-  bleTick();
   ledTick();
 }

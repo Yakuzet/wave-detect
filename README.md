@@ -4,16 +4,17 @@ ESP32-H2 kartı ile 2.4 GHz bandını (2405–2480 MHz, 16 kanal) sürekli ölç
 
 ## Dosyalar
 
-- `firmware/WaveScanH2/WaveScanH2.ino`: kartın kodu (v2.2)
-- `firmware/WaveScanH2/partitions.csv`: özel bölüm tablosu (kayıt için ~2,6 MB)
-- `WaveDetect.apk`: Android uygulaması
+- `firmware/WaveScanH2/WaveScanH2.ino`: kartın kodu (v3.0)
+- `firmware/WaveScanH2/partitions.csv`: özel bölüm tablosu (kayıt için ~3,3 MB)
+- `WaveDetect.apk`: Android uygulaması (v3.0)
 
 ## Kartın yaptıkları
 
-- Her 2 saniyenin özetini hafızasına yazar. Hafıza yaklaşık 28,7 saat geriye tutar, dolunca en eskisinin üstüne yazar.
-- Garip bir an olduğunda (ani güçlü sinyal, mikrodalga, bütün bandın bastırılması) ya da kopma bildirildiğinde, o anın 0,1 saniyelik ayrıntısını ayrıca kaydeder.
+- Her 2 saniyenin özetini hafızasına yazar.
+- Hafıza boşken yaklaşık **36 saatte** dolar. Dolunca ince kaydın **en eski yarısını siler** ve kaydetmeye devam eder. Bu yüzden ilk doluştan sonra yaklaşık her **18 saatte** bir yarım silme olur. Kartta her zaman en az son ~18 saat, en fazla ~36 saat bulunur.
+- Garip bir an olduğunda (ani güçlü sinyal, mikrodalga, bütün bandın bastırılması) ya da kopma bildirildiğinde, o anın 0,1 saniyelik ayrıntısını ayrıca kaydeder. Bunlar yarım silmeden etkilenmez. Son 30 tanesi tutulur; kopma bildirimleri otomatik olaylardan önce korunur.
 - Tuşa bir kez basmak "kopma oldu" işareti koyar.
-- Telefonla Bluetooth (adı `WaveScan`), bilgisayarla USB üzerinden konuşur.
+- **Bluetooth yok.** Kart telefona da bilgisayara da sadece USB kabloyla bağlanır.
 
 ## Kartı yükleme
 
@@ -21,10 +22,22 @@ Arduino IDE veya arduino-cli ile:
 
 - Kart tipi: `esp32:esp32:esp32h2`, `USB CDC On Boot` = Enabled
 - `partitions.csv` dosyası, `.ino` ile aynı klasörde olmalı.
+- v2'den geçerken bölüm tablosu değiştiği için karttaki kayıtlar silinir. Önce kayıtları telefona ya da bilgisayara al.
 
-## Uygulamayı kurma
+## Uygulamayı kurma ve kullanma
 
-1. `WaveDetect.apk` dosyasını telefona kopyala ve aç.
-2. Bilinmeyen kaynaklardan yüklemeye izin ver.
-3. Bluetooth ve bildirim izinlerini ver.
-4. Pil optimizasyonundan çıkarılmasına izin ver. Bu, otomatik raporların gecikmemesi için gerekli.
+1. `WaveDetect.apk` dosyasını telefona kopyala ve aç. Bilinmeyen kaynaklardan yüklemeye izin ver.
+2. Bildirim iznini ver.
+3. Kartı USB kabloyla telefona tak. Telefonun girişine uygun bir kablo ya da OTG adaptörü gerekir.
+4. Telefon "Wave Detect açılsın mı?" diye sorar. "Her zaman" de.
+5. Kayıtlar kendiliğinden aktarılır. Bitince kartı yine şarja tak.
+6. **Hatırlatma:** Kayıtlar sekmesinde "Kartı tak" hatırlatmasının süresini seç. Otomatik ayar ~16 saattir. Son aktarmadan bu süre geçerse uygulama bildirim gösterir. Hiç sorun yaşamadıysan kartı takman gerekmez.
+
+## Yapay zekâ raporu
+
+Kayıtlar sekmesindeki "Rapor oluştur" düğmesi tek bir Markdown dosyası hazırlar. Telefonda paylaşma menüsü açılır, bilgisayarda dosya iner ve panoya kopyalanır. Dosyayı bir yapay zekâ sohbetine (ör. Claude) gönderip "kopmalarda ne oldu?" diye sorman yeter. Dosya kendini anlatır; içinde şunlar var:
+
+- ölçümün açıklaması, frekans ve Wi-Fi kanal tablosu,
+- her kopmanın öncesi ve sonrası (2 saniyelik ve 0,1 saniyelik kayıt), normal anlarla karşılaştırma,
+- kartın kendiliğinden yakaladığı garip anlar,
+- saatlik özet.
