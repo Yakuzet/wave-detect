@@ -1,50 +1,52 @@
 # Wave Detect
 
-ESP32-H2 kartı ile 2.4 GHz bandını (2405–2480 MHz, 16 kanal) sürekli ölçen ve kopmaların sebebini bulmaya yarayan kayıt cihazı.
+A logger built on an ESP32-H2 board that continuously measures the 2.4 GHz band (2405–2480 MHz, 16 channels) to find the cause of connection drops.
 
-## Dosyalar
+<sub>⚠️ The app's interface is currently in Turkish only. English is coming soon.</sub>
 
-- `firmware/WaveScanH2/WaveScanH2.ino`: kartın kodu (v3.0)
-- `firmware/WaveScanH2/partitions.csv`: özel bölüm tablosu (kayıt için ~3,3 MB)
-- `WaveDetect.apk`: Android uygulaması (v3.0)
+## Files
 
-## Kartın yaptıkları
+- `firmware/WaveScanH2/WaveScanH2.ino`: the board's code (v3.0)
+- `firmware/WaveScanH2/partitions.csv`: custom partition table (~3.3 MB for logs)
+- `WaveDetect.apk`: Android app (v3.0)
 
-- Her 2 saniyenin özetini hafızasına yazar.
-- Hafıza boşken yaklaşık **36 saatte** dolar. Dolunca ince kaydın **en eski yarısını siler** ve kaydetmeye devam eder. Bu yüzden ilk doluştan sonra yaklaşık her **18 saatte** bir yarım silme olur. Kartta her zaman en az son ~18 saat, en fazla ~36 saat bulunur.
-- Garip bir an olduğunda (ani güçlü sinyal, mikrodalga, bütün bandın bastırılması) ya da kopma bildirildiğinde, o anın 0,1 saniyelik ayrıntısını ayrıca kaydeder. Bunlar yarım silmeden etkilenmez. Son 30 tanesi tutulur; kopma bildirimleri otomatik olaylardan önce korunur.
-- Tuşa bir kez basmak "kopma oldu" işareti koyar.
-- **Bluetooth yok.** Kart telefona da bilgisayara da sadece USB kabloyla bağlanır.
+## What the board does
 
-## Kartı yükleme
+- Writes a summary of every 2 seconds to its memory.
+- With empty memory it fills up in about **36 hours**. When full, it **deletes the oldest half** of the fine-grained log and keeps recording. So after the first fill, a half-delete happens roughly every **18 hours**. The board always holds at least the last ~18 hours and at most ~36 hours.
+- When something odd happens (a sudden strong signal, a microwave, the whole band being suppressed) or a drop is reported, it also saves 0.1-second detail of that moment. These are not affected by the half-delete. The last 30 are kept; reported drops are protected ahead of automatic events.
+- Pressing the button once marks "a drop happened".
+- **No Bluetooth.** The board connects to the phone or the computer only over a USB cable.
 
-Arduino IDE veya arduino-cli ile:
+## Flashing the board
 
-- Kart tipi: `esp32:esp32:esp32h2`, `USB CDC On Boot` = Enabled
-- `partitions.csv` dosyası, `.ino` ile aynı klasörde olmalı.
-- v2'den geçerken bölüm tablosu değiştiği için karttaki kayıtlar silinir. Önce kayıtları telefona ya da bilgisayara al.
+With the Arduino IDE or arduino-cli:
 
-## Uygulamayı kurma ve kullanma
+- Board type: `esp32:esp32:esp32h2`, `USB CDC On Boot` = Enabled
+- `partitions.csv` must be in the same folder as the `.ino`.
+- When upgrading from v2 the partition table changes, so the logs on the board are erased. Move the logs to the phone or the computer first.
 
-1. `WaveDetect.apk` dosyasını telefona kopyala ve aç. Bilinmeyen kaynaklardan yüklemeye izin ver.
-2. Bildirim iznini ver.
-3. Kartı USB kabloyla telefona tak. Telefonun girişine uygun bir kablo ya da OTG adaptörü gerekir.
-4. Telefon "Wave Detect açılsın mı?" diye sorar. "Her zaman" de.
-5. Kayıtlar kendiliğinden aktarılır. Bitince kartı yine şarja tak.
-6. **Hatırlatma:** Kayıtlar sekmesinde "Kartı tak" hatırlatmasının süresini seç. Otomatik ayar ~16 saattir. Son aktarmadan bu süre geçerse uygulama bildirim gösterir. Hiç sorun yaşamadıysan kartı takman gerekmez.
+## Installing and using the app
 
-## Kopma dönemleri
+1. Copy `WaveDetect.apk` to the phone and open it. Allow installing from unknown sources.
+2. Grant the notification permission.
+3. Plug the board into the phone with a USB cable. You need a cable that fits the phone's port or an OTG adapter.
+4. The phone asks whether to open Wave Detect. Choose "Always".
+5. Logs are transferred automatically. When done, put the board back on the charger.
+6. **Reminder:** in the logs tab, choose how often to be reminded to plug in the board. The automatic setting is ~16 hours. If that much time passes since the last transfer, the app shows a notification. If you had no problems, you don't need to plug in the board.
 
-Kopmayı tam anında bildirmek mümkün değil. Bu yüzden birbirine yakın bildirimler (varsayılan: en fazla 15 dk arayla) tek bir **kopma dönemi** sayılır. Bir dönemde birden çok cihaz ya da aynı cihaz birkaç kez koptuysa dönem **aktif** sayılır; kopma o süre boyunca gerçekten yaşanıyordur. Dönem, ilk bildirimden 5 dk önce başlar ve son bildirimden 2 dk sonra biter. Bu sürenin bütünü, öncesindeki 1 saatle karşılaştırılır: hangi frekans normalden sık sıçradı, hava ne kadar doldu, taban gürültü yükseldi mi.
+## Drop periods
 
-Kart powerbankte açılınca saati bilmez. Telefona takmak için çekilince de yeniden açılır. Böyle bir açılışın saati, komşu açılışlardan tahmin edilir ve "saat tahmini" diye işaretlenir. Kartın tuşuyla yapılan bildirimler kayıtla her zaman tam hizalıdır.
+A drop cannot be reported at the exact moment it happens. So reports close to each other (by default at most 15 min apart) count as one **drop period**. If several devices dropped, or the same device dropped several times, within a period, the period counts as **active**: the drop really was happening during that time. A period starts 5 min before the first report and ends 2 min after the last one. The whole of that time is compared with the hour before it: which frequency jumped more often than normal, how busy the air was, whether the noise floor rose.
 
-## Yapay zekâ raporu
+When the board turns on from a power bank, it does not know the time. It also restarts when unplugged to connect it to the phone. The time of such a boot is estimated from the neighboring boots and marked as "estimated time". Reports made with the board's button are always exactly aligned with the log.
 
-Kayıtlar sekmesindeki "Rapor oluştur" düğmesi tek bir Markdown dosyası hazırlar. Telefonda paylaşma menüsü açılır, bilgisayarda dosya iner ve panoya kopyalanır. Dosyayı bir yapay zekâ sohbetine (ör. Claude) gönderip "kopmalarda ne oldu?" diye sorman yeter. Dosya kendini anlatır; içinde şunlar var:
+## AI report
 
-- ölçümün açıklaması, frekans ve Wi-Fi kanal tablosu,
-- kopma dönemleri: dönem boyunca hangi frekansın normalden sık sıçradığı, dönemin zaman çizelgesi, normal saatlerle karşılaştırma,
-- kartın tuşuyla bildirilen kopmaların 0,1 saniyelik kaydı,
-- kartın kendiliğinden yakaladığı garip anlar,
-- saatlik özet.
+The "Create report" button in the logs tab produces a single Markdown file. On the phone the share menu opens; on a computer the file is downloaded and copied to the clipboard. Send the file to an AI chat (e.g. Claude) and ask "what happened during the drops?". The file explains itself; it contains:
+
+- a description of the measurement, a frequency and Wi-Fi channel table,
+- drop periods: which frequency jumped more often than normal during the period, the period's timeline, a comparison with normal hours,
+- the 0.1-second log of drops reported with the board's button,
+- odd moments the board caught on its own,
+- an hourly summary.
