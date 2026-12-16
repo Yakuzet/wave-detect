@@ -1,3 +1,5 @@
+<sub><sup><i>made by AI</i></sup></sub>
+
 # Wave Detect
 
 A logger built on an ESP32-H2 board that continuously measures the 2.4 GHz band (2405–2480 MHz, 16 channels) to find the cause of connection drops.
